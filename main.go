@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 
 	"github.com/google/uuid"
@@ -44,7 +46,15 @@ func main() {
 		fmt.Print("search ->")
 		query, _ = reader.ReadString('\n')
 		query = strings.TrimSpace(query)
-		search(&query)
+		var topK int
+		fmt.Print("topK ->")
+		fmt.Fscan(reader, &topK)
+		searchResults := search(&query, topK)
+		jsonResults, err := json.MarshalIndent(searchResults, "", "  ")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println("search results", string(jsonResults))
 	default:
 		fmt.Println("No such command")
 	}
@@ -104,9 +114,7 @@ func getEmbedding(q *string) []float64 {
 }
 
 func cosineSimilaritySearch(embedding []float64, topK int) []chunk {
-	// TODO: implement cosine similarity search with the records in the database
-	// read the records from the jsonl file and unmarshal them
-
+	var results []chunk
 	file, err := os.Open("records.json")
 	if err != nil {
 		log.Fatal(err)
@@ -146,10 +154,7 @@ func cosineSimilaritySearch(embedding []float64, topK int) []chunk {
 			magRecord += rec.Vector[i] * rec.Vector[i]
 		}
 
-		magQuery = sqrt(magQuery)
-		magRecord = sqrt(magRecord)
-
-		score = dot / (magQuery * magRecord)
+		score = dot / (math.Sqrt(magQuery) * math.Sqrt(magRecord))
 
 		recScore := chunk{
 			Text:  rec.Text,
@@ -159,7 +164,15 @@ func cosineSimilaritySearch(embedding []float64, topK int) []chunk {
 	}
 
 	// sort the results by score in descending order
+	sort.Slice(results, func(i, j int) bool {
+		return results[i].Score > results[j].Score
+	})
 
+	// return the topK results
+	if len(results) > topK {
+		return results[:topK]
+	}
+	return results
 }
 
 func search(q *string, topK int) searchResult {
