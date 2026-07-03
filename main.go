@@ -103,6 +103,7 @@ func getEmbedding(q *string) []float64 {
 		fmt.Println("Model failed to embed the text")
 		return nil
 	}
+	defer resp.Body.Close()
 	data, _ := io.ReadAll(resp.Body)
 
 	var ollamaResponse ollama_response
@@ -203,7 +204,17 @@ type ollama_response struct {
 }
 
 func createFixedBatching(ip *string, batchCount int, length int, batchSize int) {
+	if batchSize <= 0 {
+		fmt.Println("batch size must be greater than 0")
+		log.Fatal("batch size must be greater than 0")
+	}
 	var text string
+	// writing to a json file in the current directory
+	file, err := os.OpenFile("records.json", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer file.Close()
 	for i := 0; i < length; i += batchSize {
 		id := uuid.New()
 		end := min(i+batchSize, length)
@@ -222,7 +233,16 @@ func createFixedBatching(ip *string, batchCount int, length int, batchSize int) 
 			fmt.Println("Model failed to embed the text")
 			return
 		}
-		data, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			log.Fatal("Model failed to embed the text, status code: ", resp.StatusCode, "response body: ", string(body))
+		}
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			log.Fatal(err)
+		}
+		resp.Body.Close()
 
 		var ollamaResponse ollama_response
 		err = json.Unmarshal(data, &ollamaResponse)
@@ -238,15 +258,10 @@ func createFixedBatching(ip *string, batchCount int, length int, batchSize int) 
 			Text:        text,
 			ChunkNumber: (i / batchSize) + 1,
 		}
-		// TODO: adding to db
 		currRecordJson, err := json.Marshal(currRecord)
-
-		// writing to a json file in the current directory
-		file, err := os.OpenFile("records.json", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 		if err != nil {
 			log.Fatal(err)
 		}
-		defer file.Close()
 
 		if _, err := file.Write(currRecordJson); err != nil {
 			log.Fatal(err)
