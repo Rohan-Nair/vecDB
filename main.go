@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -12,12 +13,51 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/google/uuid"
 )
 
+// consts
 const OLLAMA_URL = "http://localhost:11434/api/embed"
 const MODEL_ID = "qwen3-embedding:0.6b"
+
+// -- end
+
+// types
+type chunk struct {
+	Text  string  `json:"text"`
+	Score float64 `json:"score"`
+}
+
+type searchResult struct {
+	Chunks []chunk `json:"chunks"`
+}
+
+type record struct {
+	Id          uuid.UUID `json:"id"`
+	Vector      []float64 `json:"vector"`
+	Text        string    `json:"text"`
+	ChunkNumber int       `json:"chunkId"`
+}
+
+type job struct {
+	Text        string
+	ChunkNumber int
+}
+
+type ollama_request struct {
+	Model string   `json:"model"`
+	Input []string `json:"input"`
+}
+
+type ollama_response struct {
+	Model      string      `json:"string"`
+	Embeddings [][]float64 `json:"embeddings"`
+}
+
+// -- end
 
 func main() {
 	var command string
@@ -79,39 +119,57 @@ func insert(ip *string, fixed int) {
 	}
 }
 
-type chunk struct {
-	Text  string  `json:"text"`
-	Score float64 `json:"score"`
+func search(q *string, topK int) searchResult {
+	fmt.Println("searching")
+	var results searchResult
+	// searching using the query string q and cosine similarity with the records in the database
+	client := &http.Client{Timeout: time.Second * 30}
+	embedding, err := getEmbeddingNew((*q), client)
+	if err != nil {
+		log.Fatal("Could not process the query")
+	}
+	chunks := cosineSimilaritySearch(embedding, topK)
+	results.Chunks = chunks
+	return results
 }
 
-type searchResult struct {
-	Chunks []chunk `json:"chunks"`
-}
-
-func getEmbedding(q *string) []float64 {
-	req := &ollama_request{
+// utils
+func getEmbeddingNew(j string, client *http.Client) (embedding []float64, err error) {
+	ollamareq := &ollama_request{
 		Model: MODEL_ID,
-		Input: []string{*q},
+		Input: []string{j},
 	}
-	body, err := json.Marshal(req)
+	body, err := json.Marshal(ollamareq)
 	if err != nil {
-		return nil
+		log.Println("Unable to marshal the json while creating the ollama req")
+		return
 	}
-
-	resp, err := http.Post(OLLAMA_URL, "application/json", bytes.NewBuffer(body))
+	req, err := http.NewRequest(http.MethodPost, OLLAMA_URL, bytes.NewReader(body))
 	if err != nil {
-		fmt.Println("Model failed to embed the text")
-		return nil
+		return
 	}
-	defer resp.Body.Close()
-	data, _ := io.ReadAll(resp.Body)
-
+	resp, err := client.Do(req)
+	if err != nil {
+		log.Println("Model failed to embed the text")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		log.Println("Model failed to embed the text, status code: ", resp.StatusCode, "response body: ", string(body))
+		return
+	}
 	var ollamaResponse ollama_response
-	err = json.Unmarshal(data, &ollamaResponse)
+	err = json.NewDecoder(resp.Body).Decode(&ollamaResponse)
+	resp.Body.Close()
 	if err != nil {
-		log.Fatal(err)
+		return
 	}
-	return ollamaResponse.Embeddings[0]
+	if len(ollamaResponse.Embeddings) == 0 {
+		log.Println("No embedding returned")
+		return nil, errors.New("No embedding returned")
+	}
+	return ollamaResponse.Embeddings[0], nil
 }
 
 func cosineSimilaritySearch(embedding []float64, topK int) []chunk {
@@ -176,31 +234,40 @@ func cosineSimilaritySearch(embedding []float64, topK int) []chunk {
 	return results
 }
 
-func search(q *string, topK int) searchResult {
-	fmt.Println("searching")
-	var results searchResult
-	// searching using the query string q and cosine similarity with the records in the database
-	embedding := getEmbedding(q)
-	chunks := cosineSimilaritySearch(embedding, topK)
-	results.Chunks = chunks
-	return results
+func worker(jobs <-chan job, results chan<- record, client *http.Client, workerWG *sync.WaitGroup) {
+	defer workerWG.Done()
+	for j := range jobs {
+		id := uuid.New()
+		embedding, err := getEmbeddingNew(j.Text, client)
+		if err != nil {
+			log.Println("error was thrown: ", err)
+			continue
+		}
+
+		results <- record{
+			Id:          id,
+			Vector:      embedding,
+			Text:        j.Text,
+			ChunkNumber: j.ChunkNumber,
+		}
+	}
 }
 
-type record struct {
-	Id          uuid.UUID `json:"id"`
-	Vector      []float64 `json:"vector"`
-	Text        string    `json:"text"`
-	ChunkNumber int       `json:"chunkId"`
-}
+func writer(results <-chan record, file *os.File, writerWG *sync.WaitGroup) {
+	defer writerWG.Done()
+	for currRecord := range results {
+		data, err := json.Marshal(currRecord)
+		if err != nil {
+			log.Println(err)
+			return
+		}
+		data = append(data, '\n')
 
-type ollama_request struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
-}
-
-type ollama_response struct {
-	Model      string      `json:"string"`
-	Embeddings [][]float64 `json:"embeddings"`
+		if _, err := file.Write(data); err != nil {
+			log.Println(err)
+			return
+		}
+	}
 }
 
 func createFixedBatching(ip *string, batchCount int, length int, batchSize int) {
@@ -209,66 +276,127 @@ func createFixedBatching(ip *string, batchCount int, length int, batchSize int) 
 		log.Fatal("batch size must be greater than 0")
 	}
 	var text string
-	// writing to a json file in the current directory
+	var texts []string
 	file, err := os.OpenFile("records.json", os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer file.Close()
+
 	for i := 0; i < length; i += batchSize {
-		id := uuid.New()
 		end := min(i+batchSize, length)
 		text = (*ip)[i:end]
-		req := &ollama_request{
-			Model: MODEL_ID,
-			Input: []string{text},
-		}
-		body, err := json.Marshal(req)
-		if err != nil {
-			return
-		}
-
-		resp, err := http.Post(OLLAMA_URL, "application/json", bytes.NewBuffer(body))
-		if err != nil {
-			fmt.Println("Model failed to embed the text")
-			return
-		}
-		if resp.StatusCode != http.StatusOK {
-			body, _ := io.ReadAll(resp.Body)
-			resp.Body.Close()
-			log.Fatal("Model failed to embed the text, status code: ", resp.StatusCode, "response body: ", string(body))
-		}
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			log.Fatal(err)
-		}
-		resp.Body.Close()
-
-		var ollamaResponse ollama_response
-		err = json.Unmarshal(data, &ollamaResponse)
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		embedding := ollamaResponse.Embeddings[0]
-
-		currRecord := &record{
-			Id:          id,
-			Vector:      embedding,
-			Text:        text,
-			ChunkNumber: (i / batchSize) + 1,
-		}
-		currRecordJson, err := json.Marshal(currRecord)
-		if err != nil {
-			log.Fatal(err)
-		}
-
-		if _, err := file.Write(currRecordJson); err != nil {
-			log.Fatal(err)
-		}
-		if _, err := file.WriteString("\n"); err != nil {
-			log.Fatal(err)
-		}
+		texts = append(texts, text)
 	}
+	client := &http.Client{Timeout: time.Second * 30}
+	const numWorkers = 5
+	jobs := make(chan job, numWorkers)
+	results := make(chan record, numWorkers)
+
+	// starding the workers
+	var workerWG sync.WaitGroup
+	for w := 1; w <= numWorkers; w++ {
+		workerWG.Add(1)
+		go worker(jobs, results, client, &workerWG)
+	}
+
+	// starting the writer worker
+	var writerWg sync.WaitGroup
+	writerWg.Add(1)
+	go writer(results, file, &writerWg)
+
+	for i, text := range texts {
+		j := job{Text: text, ChunkNumber: i + 1}
+		jobs <- j
+	}
+	close(jobs)
+	workerWG.Wait()
+	close(results)
+	writerWg.Wait()
+
 	fmt.Println("Uploaded", batchCount, " number of batches")
+}
+
+// -- end
+
+// graveyard
+func worker_old(text string, i int, batchSize int, file *os.File) {
+	// worker function to create the embedding
+	id := uuid.New()
+	req := &ollama_request{
+		Model: MODEL_ID,
+		Input: []string{text},
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return
+	}
+
+	resp, err := http.Post(OLLAMA_URL, "application/json", bytes.NewBuffer(body))
+	if err != nil {
+		fmt.Println("Model failed to embed the text")
+		return
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		log.Fatal("Model failed to embed the text, status code: ", resp.StatusCode, "response body: ", string(body))
+	}
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		log.Fatal(err)
+	}
+	resp.Body.Close()
+
+	var ollamaResponse ollama_response
+	err = json.Unmarshal(data, &ollamaResponse)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	embedding := ollamaResponse.Embeddings[0]
+
+	currRecord := &record{
+		Id:          id,
+		Vector:      embedding,
+		Text:        text,
+		ChunkNumber: (i / batchSize) + 1,
+	}
+	currRecordJson, err := json.Marshal(currRecord)
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if _, err := file.Write(currRecordJson); err != nil {
+		log.Fatal(err)
+	}
+	if _, err := file.WriteString("\n"); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func getEmbedding(q *string) []float64 {
+	req := &ollama_request{
+		Model: MODEL_ID,
+		Input: []string{*q},
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return nil
+	}
+
+	resp, err := http.Post(OLLAMA_URL, "application/json", bytes.NewBuffer(body))
+	if err != nil {
+		fmt.Println("Model failed to embed the text")
+		return nil
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(resp.Body)
+
+	var ollamaResponse ollama_response
+	err = json.Unmarshal(data, &ollamaResponse)
+	if err != nil {
+		log.Fatal(err)
+	}
+	return ollamaResponse.Embeddings[0]
 }
